@@ -69,8 +69,23 @@ CONFIG_FILE=config.prod.json deploy --restore \
 
 This will:
 - Create MySQL/PostgreSQL services if they don't exist
+- Give newly created MySQL services the password from the backup
+  (`mysql-passwords.json`, mode 600), so apps whose secrets hold an explicit
+  `DATABASE_PASSWORD` keep connecting. An existing service keeps its password.
 - Import database dumps
 - Restore small storage directories
+
+Treat the backup folder as secret: it holds the dumps and the service passwords.
+
+### Settings kept only on the server
+
+Some Dokku settings are not part of an app's env or code. Record them in the
+config before migrating, or the new server will not have them:
+
+- **CORS (`dokku-nginx-cors`)**: set `nginx_cors: true` and, if needed,
+  `nginx_cors_origin`. An app with neither key is left unmanaged: deploys do
+  not change its CORS state, so set it explicitly for the target. `--sync`
+  reports apps whose server has CORS enabled while the config leaves it unset.
 
 ### 4. Deploy Apps
 

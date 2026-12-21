@@ -298,6 +298,12 @@ apply_nginx_cors_configuration() {
     local origin current_origin cors_enabled cors_desired encoded_origin
 
     origin=$(echo "$deployment" | jq -r '.nginx_cors_origin // empty')
+    # Without nginx_cors or nginx_cors_origin in the config, CORS is not managed:
+    # leave whatever is set on the server. Treating a missing key as "disabled"
+    # silently removed CORS that had been enabled by hand.
+    if ! echo "$deployment" | jq -e 'has("nginx_cors") or has("nginx_cors_origin")' >/dev/null; then
+        return 0
+    fi
     cors_desired=$(echo "$deployment" | jq -r 'if .nginx_cors == true then true elif .nginx_cors == false then false else (.nginx_cors_origin // "") != "" end')
 
     if [ "$DRY_RUN" = true ]; then
