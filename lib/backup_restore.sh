@@ -25,6 +25,53 @@ print_skipped_migration_summary() {
     echo ""
 }
 
+# MySQL service passwords travel with the backup so a restored service keeps the
+# password that the apps' existing DATABASE_PASSWORD secrets expect. The file is
+# written mode 600 next to the dumps.
+record_mysql_service_password() {
+    local backup_dir=$1
+    local service=$2
+    local password=$3
+    local file="$backup_dir/mysql-passwords.json"
+    local current='{}'
+    [ -f "$file" ] && current=$(cat "$file")
+    (
+        umask 077
+        printf '%s' "$current" | jq -c --arg service "$service" --arg password "$password" '. + {($service): $password}' > "$file.tmp"
+        mv "$file.tmp" "$file"
+    )
+    chmod 600 "$file"
+}
+
+backed_up_mysql_service_password() {
+    local restore_dir=$1
+    local service=$2
+    jq -r --arg service "$service" '.[$service] // empty' "$restore_dir/mysql-passwords.json" 2>/dev/null || true
+}
+
+# Sets the service user's password on the target and updates the plugin's
+# PASSWORD file. The password is embedded (base64) in the script sent on stdin,
+# so it never appears in a command line or in output.
+apply_mysql_service_password() {
+    local service=$1
+    local password=$2
+    local encoded
+    encoded=$(printf '%s' "$password" | base64 | tr -d '\n')
+    ssh "$SSH_ALIAS" "bash -s" <<REMOTE
+set -euo pipefail
+svc='$service'
+pw=\$(printf '%s' '$encoded' | base64 -d)
+d=/var/lib/dokku/services/mysql/\$svc
+c=dokku.mysql.\$svc
+root=\$(cat "\$d/ROOTPASSWORD")
+for _ in \$(seq 1 60); do docker exec -e MYSQL_PWD="\$root" "\$c" mysqladmin -uroot ping >/dev/null 2>&1 && break; sleep 2; done
+sql_pw=\$(printf '%s' "\$pw" | sed "s/'/''/g")
+printf "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'; ALTER USER 'mysql'@'%%' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;" "\$sql_pw" | docker exec -i -e MYSQL_PWD="\$root" "\$c" mysql -uroot
+printf '%s' "\$pw" > "\$d/PASSWORD"
+docker exec -i -e MYSQL_PWD="\$pw" "\$c" mysql -umysql -e 'select 1' >/dev/null
+REMOTE
+}
+
 backup_mysql_services() {
     local backup_dir=$1
     shift
@@ -85,6 +132,14 @@ backup_mysql_services() {
                     mysql_version_map=$(printf '%s' "$mysql_version_map" | jq -c --arg service "$service" --arg version "$service_version" '. + {($service): $version}')
                     printf '%s\n' "$mysql_version_map" > "$backup_dir/mysql-versions.json"
                 fi
+                local service_password
+                service_password=$(ssh -n "$SSH_ALIAS" "cat /var/lib/dokku/services/mysql/$service/PASSWORD" 2>/dev/null || true)
+                if [ -n "$service_password" ]; then
+                    record_mysql_service_password "$backup_dir" "$service" "$service_password"
+                    echo -e "${GREEN}   Saved service password (mysql-passwords.json, mode 600)${NC}"
+                else
+                    echo -e "${YELLOW}   Could not read service password; a restore will create a new one${NC}"
+                fi
             else
                 echo -e "${RED}   Failed to backup MySQL service: $service${NC}"
                 rm -f "$mysql_backup"
@@ -126,7 +181,9 @@ restore_mysql_services() {
             continue
         fi
 
+        local service_created=false
         if ! ssh $SSH_ALIAS "dokku mysql:exists $service" 2>/dev/null; then
+            service_created=true
             echo -e "${BLUE}   Creating missing MySQL service: $service${NC}"
             local service_version
             service_version=$(jq -r --arg service "$service" '.[$service] // empty' "$restore_dir/mysql-versions.json" 2>/dev/null || true)
@@ -159,6 +216,25 @@ restore_mysql_services() {
 
         if [ $retries -eq $max_retries ]; then
             echo -e "${YELLOW}   Warning: MySQL service may not be fully ready${NC}"
+        fi
+
+        local saved_password
+        saved_password=$(backed_up_mysql_service_password "$restore_dir" "$service")
+        if [ -n "$saved_password" ]; then
+            if [ "$service_created" = true ]; then
+                if apply_mysql_service_password "$service" "$saved_password"; then
+                    echo -e "${GREEN}   Applied the source service password${NC}"
+                else
+                    echo -e "${RED}   Failed to apply the source service password; apps using the old DATABASE_PASSWORD will not connect${NC}"
+                    return 1
+                fi
+            else
+                local current_password
+                current_password=$(ssh -n "$SSH_ALIAS" "cat /var/lib/dokku/services/mysql/$service/PASSWORD" 2>/dev/null || true)
+                if [ -n "$current_password" ] && [ "$current_password" != "$saved_password" ]; then
+                    echo -e "${YELLOW}   Existing service password differs from the backup; leaving it unchanged (linked apps depend on it)${NC}"
+                fi
+            fi
         fi
 
         if xz -dc "$file" | ssh $SSH_ALIAS "dokku mysql:import $service" >/dev/null 2>&1; then

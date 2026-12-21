@@ -338,7 +338,7 @@ get_effective_local_summary_for_domain() {
                 builder: ($child.builder // $parent.builder // null),
                 postgres: (($child.postgres // $parent.postgres // false) == true or ($child.postgres // $parent.postgres // false) == "true"),
                 letsencrypt: (if ($child | has("letsencrypt")) then ($child.letsencrypt == true or $child.letsencrypt == "true") else (($parent.letsencrypt // false) == true or ($parent.letsencrypt // false) == "true") end),
-                nginx_cors: (if ($child | has("nginx_cors")) then $child.nginx_cors else ($parent.nginx_cors // false) end),
+                nginx_cors: (if ($child | has("nginx_cors")) then $child.nginx_cors elif ($parent | has("nginx_cors")) then $parent.nginx_cors else null end),
                 nginx_cors_origin: ($child.nginx_cors_origin // $parent.nginx_cors_origin // null),
                 env_vars: ((($parent.env_vars // {}) + ($child.env_vars // {})) | to_entries | sort_by(.key) | from_entries),
                 build_args: ((($parent.build_args // {}) + ($child.build_args // {})) | to_entries | sort_by(.key) | from_entries),
@@ -561,7 +561,7 @@ run_sync_check() {
             builder: (.builder // null),
             postgres: (.postgres == true),
             letsencrypt: (if has("letsencrypt") then (.letsencrypt == true or .letsencrypt == "true") else false end),
-            nginx_cors: (if has("nginx_cors") then .nginx_cors else false end),
+            nginx_cors: (if has("nginx_cors") then .nginx_cors else null end),
             nginx_cors_origin: (.nginx_cors_origin // null),
             env_vars: ((.env_vars // {}) | to_entries | sort_by(.key) | from_entries),
             build_args: ((.build_args // {}) | to_entries | sort_by(.key) | from_entries),
@@ -654,6 +654,15 @@ run_sync_check() {
                    { [ "$local_val" = "\"master\"" ] && [ "$remote_val" = "\"main\"" ]; }; then
                     continue
                 fi
+            fi
+
+            # nginx_cors unset in config means "not managed". Only report drift
+            # when the server has CORS enabled, so the config can adopt it.
+            if [ "$field" = "nginx_cors" ] && [ "$local_val" = "null" ] && [ "$remote_val" != "true" ]; then
+                continue
+            fi
+            if [ "$field" = "nginx_cors_origin" ] && [ "$local_val" = "null" ] && [ "$(echo "$local_summary" | jq -c '.nginx_cors')" = "null" ] && [ "$remote_val" = "null" ]; then
+                continue
             fi
 
             if [ "$field" = "extra_domains" ]; then
